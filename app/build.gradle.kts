@@ -121,7 +121,8 @@ android {
         // after seeing it. Pass -ParmbatDebuggable=true to keep a debuggable
         // container when the container itself is what is being debugged.
         debug {
-            applicationIdSuffix = ".debug"
+            applicationIdSuffix = ".keyboardfix2"
+            versionNameSuffix = "-keyboard2"
             isDebuggable = (project.findProperty("armbatDebuggable") as String?) == "true"
         }
     }

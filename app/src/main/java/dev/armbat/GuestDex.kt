@@ -78,9 +78,9 @@ import java.util.zip.ZipFile
 object GuestDex {
 
     /** Bump when the rewrite rules or the cache layout change. */
-    private const val CACHE_VERSION = 16
+    private const val CACHE_VERSION = 17
     private const val PUZZLE_CRAFT = "com.chillingo.puzzlecraft.android.ajagplay"
-    private const val ALERT_DIALOG = "Landroid/app/AlertDialog;"
+    private const val ALERT_BUILDER = "Landroid/app/AlertDialog\$Builder;"
 
     private const val CACHE_MARKER = ".ok"
     private const val DEX_CLASS_LOADER_CLASS = "Ldalvik/system/DexClassLoader;"
@@ -294,7 +294,7 @@ object GuestDex {
                     EGL11_CLASS,
                     EGL14_CLASS,
                     GL_SURFACE_VIEW_CLASS,
-                    ALERT_DIALOG,
+                    ALERT_BUILDER,
                 ),
             )
         ) {
@@ -954,19 +954,20 @@ object GuestDex {
     }
 
     /**
-     * Puzzle Craft creates its naming dialog with a platform EditText.
-     * Its activity is virtual, and the system IME may refuse the guest window
-     * or its uninstalled package identity. Keep the original dialog and its
-     * listeners, but collect text in an installed host activity's own window.
+     * Intercept the builder before the dialog is shown. Put the keyboard into
+     * the existing dialog instead of opening another Android window: its buttons
+     * already receive touch input on the guest display. No IME or injected events.
      */
-    private fun puzzleCraftDialog(instruction: Instruction): Instruction? {
+    internal fun puzzleCraftDialog(instruction: Instruction): Instruction? {
         val reference = (instruction as? ReferenceInstruction)?.reference
             as? MethodReference ?: return null
-        if (reference.definingClass != ALERT_DIALOG || reference.name != "show" ||
-            reference.parameterTypes.isNotEmpty() || reference.returnType != "V"
+        if (reference.definingClass != ALERT_BUILDER || reference.name != "setView" ||
+            reference.parameterTypes.map { it.toString() } != listOf("Landroid/view/View;") ||
+            reference.returnType != ALERT_BUILDER
         ) return null
         val target = ImmutableMethodReference(
-            "Ldev/armbat/GuestDex;", "showPuzzleCraftDialog", listOf(ALERT_DIALOG), "V",
+            "Ldev/armbat/GuestDex;", "setPuzzleCraftView",
+            listOf(ALERT_BUILDER, "Landroid/view/View;"), ALERT_BUILDER,
         )
         return when (instruction) {
             is Instruction35c -> if (instruction.opcode == Opcode.INVOKE_VIRTUAL)
@@ -984,89 +985,78 @@ object GuestDex {
         }
     }
 
-    /** Called from the guest dex; the original game's dialog and callbacks survive. */
+    /** Retain the game's exact EditText and its TextWatchers and button callbacks. */
     @JvmStatic
-    fun showPuzzleCraftDialog(dialog: android.app.AlertDialog) {
-        dialog.show()
-        val decor = dialog.window?.decorView ?: return
-        val field = firstEditText(decor) ?: return
-        val host = hostActivity(dialog.context) ?: run {
-            ArmbatLog.w("Armbat", "keyboard bridge: no host activity")
-            return
+    fun setPuzzleCraftView(
+        builder: android.app.AlertDialog.Builder,
+        view: android.view.View,
+    ): android.app.AlertDialog.Builder {
+        val field = view as? android.widget.EditText ?: return builder.setView(view)
+        if (field.parent != null) return builder.setView(view)
+        val context = field.context
+        val density = context.resources.displayMetrics.density
+        fun dp(value: Int): Int = (value * density).toInt().coerceAtLeast(1)
+        val vertical = android.widget.LinearLayout(context).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+        }
+        // Keep the text field editable by this keypad, but never let Android
+        // ask the system IME to serve the uninstalled guest package.
+        field.showSoftInputOnFocus = false
+        field.isSingleLine = true
+        vertical.addView(field, android.widget.LinearLayout.LayoutParams(-1, -2))
+
+        fun setName(value: String) {
+            field.setText(value)
+            field.setSelection(field.text.length)
         }
 
-        // Do not share the virtual context or its InputMethodManager. The
-        // host edit field has the real package, display and window token.
-        var opening = false
-        fun openKeyboard() {
-            if (opening || host.isFinishing || host.isDestroyed || !dialog.isShowing) return
-            opening = true
-            runCatching {
-                val input = android.widget.EditText(host).apply {
-                    isSingleLine = true
-                    inputType = android.text.InputType.TYPE_CLASS_TEXT or
-                        android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-                    setText(field.text)
-                    setSelection(text.length)
-                    hint = "Village name"
+        fun keyRow(labels: List<String>, onKey: (String) -> Unit) {
+            val row = android.widget.LinearLayout(context).apply {
+                orientation = android.widget.LinearLayout.HORIZONTAL
+            }
+            labels.forEach { label ->
+                val key = android.widget.Button(context).apply {
+                    text = label
+                    textSize = if (labels.size >= 7) 13f else 14f
+                    isAllCaps = false
+                    minWidth = 0
+                    minimumWidth = 0
+                    minHeight = 0
+                    minimumHeight = 0
+                    setPadding(0, 0, 0, 0)
+                    setOnClickListener { onKey(label) }
                 }
-                val panel = android.app.AlertDialog.Builder(host)
-                    .setTitle("Village name")
-                    .setMessage("Enter the name, then confirm it in the game.")
-                    .setView(input)
-                    .setPositiveButton(android.R.string.ok) { _, _ ->
-                        if (dialog.isShowing) {
-                            field.setText(input.text.toString())
-                            field.setSelection(field.text.length)
-                        }
-                    }
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .create()
-                panel.setOnDismissListener { opening = false }
-                panel.show()
-                panel.window?.setSoftInputMode(
-                    android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or
-                        android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
-                )
-                input.requestFocus()
-                input.postDelayed({
-                    if (panel.isShowing) {
-                        val ime = host.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
-                        ime?.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
-                    }
-                }, 250)
-                ArmbatLog.i("Armbat", "keyboard bridge: host input dialog shown")
-            }.onFailure {
-                opening = false
-                ArmbatLog.w("Armbat", "keyboard bridge: $it")
+                row.addView(key, android.widget.LinearLayout.LayoutParams(0, dp(36), 1f))
+            }
+            vertical.addView(row, android.widget.LinearLayout.LayoutParams(-1, -2))
+        }
+        keyRow(listOf("Vesnice", "Clear")) { label ->
+            setName(if (label == "Vesnice") "Vesnice" else "")
+        }
+        var uppercase = true
+        val rows = listOf("QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM", "1234567890")
+        rows.forEach { letters ->
+            keyRow(letters.map { it.toString() }) { letter ->
+                val next = if (uppercase) letter else letter.lowercase(java.util.Locale.ROOT)
+                setName(field.text.toString() + next)
+                uppercase = false
             }
         }
-
-        // Open once automatically; tapping the original field can retry.
-        field.setOnClickListener { openKeyboard() }
-        host.window.decorView.post { openKeyboard() }
-    }
-
-    private fun hostActivity(context: Context): android.app.Activity? {
-        var current: Context = context
-        repeat(16) {
-            if (current is android.app.Activity && current.packageName == BuildConfig.APPLICATION_ID)
-                return current as android.app.Activity
-            val base = (current as? android.content.ContextWrapper)?.baseContext ?: return null
-            if (base === current) return null
-            current = base
-        }
-        return null
-    }
-
-    private fun firstEditText(view: android.view.View): android.widget.EditText? {
-        if (view is android.widget.EditText) return view
-        if (view is android.view.ViewGroup) {
-            for (i in 0 until view.childCount) {
-                firstEditText(view.getChildAt(i))?.let { return it }
+        keyRow(listOf("Shift", "Space", "Delete")) { label ->
+            when (label) {
+                "Shift" -> uppercase = !uppercase
+                "Space" -> setName(field.text.toString() + " ")
+                "Delete" -> setName(field.text.toString().dropLast(1))
             }
         }
-        return null
+        // On small guest screens, keep the keys reachable by scrolling.
+        val scroll = android.widget.ScrollView(context).apply {
+            isFillViewport = false
+            addView(vertical)
+        }
+        ArmbatLog.i("Armbat", "keyboard bridge v2: embedded village keypad installed")
+        return builder.setView(scroll)
     }
 
     private fun rewritePath(value: String, rules: List<Pair<String, String>>): String {

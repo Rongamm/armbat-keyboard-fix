@@ -34,12 +34,12 @@ jobs:
       - name: Stage and verify APK
         run: |
           mkdir -p out
-          cp app/build/outputs/apk/debug/app-debug.apk out/armbat-keyboard-fix-v0.2.0.apk
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose out/armbat-keyboard-fix-v0.2.0.apk
+          cp app/build/outputs/apk/debug/app-debug.apk out/armbat-keyboard-fix-v0.2.0-r2.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose out/armbat-keyboard-fix-v0.2.0-r2.apk
           sha256sum out/*.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: armbat-keyboard-fix-v0.2.0
+          name: armbat-keyboard-fix-v0.2.0-r2
           path: out/*.apk
           if-no-files-found: error
           retention-days: 90
