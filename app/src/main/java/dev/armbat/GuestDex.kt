@@ -78,7 +78,9 @@ import java.util.zip.ZipFile
 object GuestDex {
 
     /** Bump when the rewrite rules or the cache layout change. */
-    private const val CACHE_VERSION = 15
+    private const val CACHE_VERSION = 16
+    private const val PUZZLE_CRAFT = "com.chillingo.puzzlecraft.android.ajagplay"
+    private const val ALERT_DIALOG = "Landroid/app/AlertDialog;"
 
     private const val CACHE_MARKER = ".ok"
     private const val DEX_CLASS_LOADER_CLASS = "Ldalvik/system/DexClassLoader;"
@@ -292,6 +294,7 @@ object GuestDex {
                     EGL11_CLASS,
                     EGL14_CLASS,
                     GL_SURFACE_VIEW_CLASS,
+                    ALERT_DIALOG,
                 ),
             )
         ) {
@@ -376,6 +379,9 @@ object GuestDex {
                             ) {
                                 pendingDexLoaderObjects.clear()
                             }
+                        }
+                        if (packageName == PUZZLE_CRAFT) {
+                            puzzleCraftDialog(instruction)?.let { return it }
                         }
                         presentation(instruction)?.let { return it }
                         connectivityQuery(instruction)?.let { return it }
@@ -945,6 +951,122 @@ object GuestDex {
             }
             else -> null
         }
+    }
+
+    /**
+     * Puzzle Craft creates its naming dialog with a platform EditText.
+     * Its activity is virtual, and the system IME may refuse the guest window
+     * or its uninstalled package identity. Keep the original dialog and its
+     * listeners, but collect text in an installed host activity's own window.
+     */
+    private fun puzzleCraftDialog(instruction: Instruction): Instruction? {
+        val reference = (instruction as? ReferenceInstruction)?.reference
+            as? MethodReference ?: return null
+        if (reference.definingClass != ALERT_DIALOG || reference.name != "show" ||
+            reference.parameterTypes.isNotEmpty() || reference.returnType != "V"
+        ) return null
+        val target = ImmutableMethodReference(
+            "Ldev/armbat/GuestDex;", "showPuzzleCraftDialog", listOf(ALERT_DIALOG), "V",
+        )
+        return when (instruction) {
+            is Instruction35c -> if (instruction.opcode == Opcode.INVOKE_VIRTUAL)
+                ImmutableInstruction35c(
+                    Opcode.INVOKE_STATIC, instruction.registerCount,
+                    instruction.registerC, instruction.registerD, instruction.registerE,
+                    instruction.registerF, instruction.registerG, target,
+                ) else null
+            is Instruction3rc -> if (instruction.opcode == Opcode.INVOKE_VIRTUAL_RANGE)
+                ImmutableInstruction3rc(
+                    Opcode.INVOKE_STATIC_RANGE, instruction.startRegister,
+                    instruction.registerCount, target,
+                ) else null
+            else -> null
+        }
+    }
+
+    /** Called from the guest dex; the original game's dialog and callbacks survive. */
+    @JvmStatic
+    fun showPuzzleCraftDialog(dialog: android.app.AlertDialog) {
+        dialog.show()
+        val decor = dialog.window?.decorView ?: return
+        val field = firstEditText(decor) ?: return
+        val host = hostActivity(dialog.context) ?: run {
+            ArmbatLog.w("Armbat", "keyboard bridge: no host activity")
+            return
+        }
+
+        // Do not share the virtual context or its InputMethodManager. The
+        // host edit field has the real package, display and window token.
+        var opening = false
+        fun openKeyboard() {
+            if (opening || host.isFinishing || host.isDestroyed || !dialog.isShowing) return
+            opening = true
+            runCatching {
+                val input = android.widget.EditText(host).apply {
+                    isSingleLine = true
+                    inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                        android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                    setText(field.text)
+                    setSelection(text.length)
+                    hint = "Village name"
+                }
+                val panel = android.app.AlertDialog.Builder(host)
+                    .setTitle("Village name")
+                    .setMessage("Enter the name, then confirm it in the game.")
+                    .setView(input)
+                    .setPositiveButton(android.R.string.ok) { _, _ ->
+                        if (dialog.isShowing) {
+                            field.setText(input.text.toString())
+                            field.setSelection(field.text.length)
+                        }
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .create()
+                panel.setOnDismissListener { opening = false }
+                panel.show()
+                panel.window?.setSoftInputMode(
+                    android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or
+                        android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
+                )
+                input.requestFocus()
+                input.postDelayed({
+                    if (panel.isShowing) {
+                        val ime = host.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                        ime?.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                    }
+                }, 250)
+                ArmbatLog.i("Armbat", "keyboard bridge: host input dialog shown")
+            }.onFailure {
+                opening = false
+                ArmbatLog.w("Armbat", "keyboard bridge: $it")
+            }
+        }
+
+        // Open once automatically; tapping the original field can retry.
+        field.setOnClickListener { openKeyboard() }
+        host.window.decorView.post { openKeyboard() }
+    }
+
+    private fun hostActivity(context: Context): android.app.Activity? {
+        var current: Context = context
+        repeat(16) {
+            if (current is android.app.Activity && current.packageName == BuildConfig.APPLICATION_ID)
+                return current as android.app.Activity
+            val base = (current as? android.content.ContextWrapper)?.baseContext ?: return null
+            if (base === current) return null
+            current = base
+        }
+        return null
+    }
+
+    private fun firstEditText(view: android.view.View): android.widget.EditText? {
+        if (view is android.widget.EditText) return view
+        if (view is android.view.ViewGroup) {
+            for (i in 0 until view.childCount) {
+                firstEditText(view.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
     }
 
     private fun rewritePath(value: String, rules: List<Pair<String, String>>): String {
